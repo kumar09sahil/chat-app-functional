@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+coverage/
+*.log
+*.tsbuildinfo
+uploads/
+doc/05-operations-and-learning.md
+doc/06-interview-guide.md

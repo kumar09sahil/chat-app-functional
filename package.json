@@ -1,0 +1,1 @@
+{"name":"chat-app-functional","private":true,"workspaces":["backend","frontend"],"scripts":{"dev":"npm run dev --workspace backend","dev:frontend":"npm run dev --workspace frontend","build":"npm run build --workspace backend && npm run build --workspace frontend","smoke":"node scripts/smoke-test.cjs","start":"npm start --workspace backend"}}
