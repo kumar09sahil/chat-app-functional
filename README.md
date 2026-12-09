@@ -71,3 +71,130 @@ Run the end-to-end HTTP/Socket.IO smoke checks against the running Compose stack
 - `docker-compose.yml`: local infrastructure.
 
 Set a unique `JWT_SECRET` in `.env` outside local development. Local database credentials are for a developer machine only.
+
+## Architecture diagrams
+
+### High-level architecture
+
+```mermaid
+flowchart LR
+  Browser[Browser: React + TypeScript]
+  Proxy[Nginx: static app, API and Socket.IO proxy]
+  API[Express + Socket.IO backend]
+  PG[(PostgreSQL: users, conversations, memberships, media metadata, outbox)]
+  Mongo[(MongoDB: messages)]
+  Redis[(Redis: presence and Socket.IO adapter)]
+  Kafka[(Kafka: durable chat events)]
+  Files[(Persistent upload volume)]
+  Prom[Prometheus]
+  Graf[Grafana]
+
+  Browser -->|HTTPS / REST / WebSocket| Proxy
+  Proxy -->|/api, /socket.io| API
+  API --> PG
+  API --> Mongo
+  API --> Redis
+  API --> Files
+  API -->|outbox publisher| Kafka
+  Kafka -->|message fanout consumer| API
+  Prom -->|scrapes /metrics| API
+  Graf --> Prom
+```
+
+### High-level message sequence
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor A as Sender browser
+  actor B as Recipient browser
+  participant N as Nginx
+  participant API as Express + Socket.IO
+  participant PG as PostgreSQL
+  participant M as MongoDB
+  participant K as Kafka
+  participant R as Redis adapter
+
+  A->>N: POST message (JWT, clientMessageId, text)
+  N->>API: Forward REST request
+  API->>PG: Verify membership; begin transaction
+  API->>M: Insert message (deduplicate retry)
+  API->>PG: Update conversation and insert outbox event; commit
+  API-->>A: Return saved message
+  API->>K: Publisher sends pending outbox event
+  K->>API: Fanout consumer receives event
+  API->>M: Load saved message
+  API->>R: Emit message:created to conversation room
+  R-->>B: Deliver to connected authorized recipients
+```
+
+### Low-level data and event flow
+
+```mermaid
+flowchart TB
+  subgraph Frontend[frontend/src]
+    App[App.tsx: auth, conversations, messages, uploads]
+    Client[REST fetch + socket.io-client]
+    App --> Client
+  end
+
+  subgraph Backend[backend/src]
+    Server[server.ts: startup and dependency wiring]
+    Routes[app.ts: REST handlers, auth checks, socket handlers]
+    Auth[auth.ts: JWT verification and creation]
+    Events[events.ts: outbox publisher and Kafka fanout]
+    DB[db.ts: schema setup, indexes, DB clients]
+    Metrics[metrics.ts: Prometheus registry]
+    Server --> Routes
+    Server --> Events
+    Server --> DB
+    Routes --> Auth
+    Routes --> DB
+    Routes --> Metrics
+    Events --> DB
+  end
+
+  Client -->|HTTPS REST + WebSocket| Routes
+  Routes -->|users, conversations, members, media metadata, outbox| PG[(PostgreSQL)]
+  Routes -->|message documents and history| Mongo[(MongoDB)]
+  Routes -->|uploads| Uploads[(chat_uploads volume)]
+  Routes -->|presence and socket rooms| Redis[(Redis)]
+  Events -->|chat.message.created / deleted| Kafka[(Kafka)]
+  Kafka --> Events
+  Routes -->|authorized room events| Client
+  Prometheus[Prometheus] -->|scrape /metrics| Metrics
+```
+
+### Low-level message write sequence
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor C as React client
+  participant E as Express route (app.ts)
+  participant J as JWT middleware (auth.ts)
+  participant P as PostgreSQL
+  participant M as MongoDB
+  participant O as Outbox publisher (events.ts)
+  participant K as Kafka
+  participant F as Fanout consumer (events.ts)
+  participant S as Socket.IO / Redis adapter
+
+  C->>E: POST /api/v1/conversations/:id/messages
+  E->>J: Validate Bearer token
+  J-->>E: Authenticated user ID
+  E->>P: Confirm conversation membership
+  E->>M: Insert by clientMessageId (retry safe)
+  M-->>E: Saved message ID
+  E->>P: In transaction: update last_message_id; insert outbox event
+  P-->>E: Commit
+  E-->>C: HTTP 201 with saved message
+  O->>P: Read unpublished outbox rows
+  O->>K: Publish chat.message.created keyed by conversation
+  O->>P: Mark event published after Kafka acknowledgement
+  K->>F: Deliver event
+  F->>M: Load canonical message by ID
+  F->>S: Emit message:created to conversation room
+  S-->>C: Deliver event to connected room members
+```
+
