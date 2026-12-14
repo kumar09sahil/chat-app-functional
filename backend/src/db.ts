@@ -45,6 +45,7 @@ export async function connectDatabases(): Promise<void> {
       id UUID PRIMARY KEY, aggregate_id UUID NOT NULL, event_type TEXT NOT NULL,
       payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), published_at TIMESTAMPTZ
     );
+    CREATE INDEX IF NOT EXISTS outbox_events_pending_idx ON outbox_events (created_at) WHERE published_at IS NULL;
   `);
   await mongo.connect();
   const messages = mongo.db('chat').collection('messages');

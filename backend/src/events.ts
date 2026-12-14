@@ -8,20 +8,63 @@ import { runtimeState } from './state';
 const kafka = new Kafka({ clientId: 'chat-app', brokers: config.kafkaBrokers });
 const producer = kafka.producer();
 
-/** Publish outbox events, marking them only after Kafka accepts each event. */
-export async function publishOutboxOnce(): Promise<void> {
-  const pending = await sql.query('SELECT id,aggregate_id,event_type,payload FROM outbox_events WHERE published_at IS NULL ORDER BY created_at LIMIT 50');
-  for (const event of pending.rows) {
-    await producer.send({ topic: event.event_type, messages: [{ key: event.aggregate_id, value: JSON.stringify({ eventId: event.id, ...event.payload }) }] });
-    await sql.query('UPDATE outbox_events SET published_at=now() WHERE id=$1', [event.id]);
+const OUTBOX_BATCH_SIZE = 500;
+const OUTBOX_IDLE_POLL_MS = 100;
+const OUTBOX_ERROR_BACKOFF_MS = 1000;
+
+/**
+ * Publish one batch of pending outbox events in a single Kafka request and mark
+ * them published in the same transaction that locked them. Rows are locked with
+ * SKIP LOCKED so several backend replicas can drain the outbox without double work.
+ * Returns the number of events published.
+ */
+export async function publishOutboxOnce(limit = OUTBOX_BATCH_SIZE): Promise<number> {
+  const client = await sql.connect();
+  try {
+    await client.query('BEGIN');
+    const pending = await client.query(
+      'SELECT id,aggregate_id,event_type,payload FROM outbox_events WHERE published_at IS NULL ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED',
+      [limit]
+    );
+    if (pending.rows.length === 0) { await client.query('COMMIT'); return 0; }
+    const byTopic = new Map<string, { key: string; value: string }[]>();
+    for (const event of pending.rows) {
+      const list = byTopic.get(event.event_type) ?? [];
+      list.push({ key: event.aggregate_id, value: JSON.stringify({ eventId: event.id, ...event.payload }) });
+      byTopic.set(event.event_type, list);
+    }
+    // Messages for one conversation share a key, so they keep their order within a partition.
+    await producer.sendBatch({ topicMessages: [...byTopic].map(([topic, messages]) => ({ topic, messages })) });
+    await client.query('UPDATE outbox_events SET published_at=now() WHERE id = ANY($1::uuid[])', [pending.rows.map((e) => e.id)]);
+    await client.query('COMMIT');
+    return pending.rows.length;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
   }
 }
 
-/** Run the small local outbox publisher; pending records remain durable on failure. */
+/** Drain the outbox continuously: loop while batches are full, poll briefly when idle. */
+async function runOutboxLoop(): Promise<never> {
+  for (;;) {
+    let delay = OUTBOX_IDLE_POLL_MS;
+    try {
+      if ((await publishOutboxOnce()) === OUTBOX_BATCH_SIZE) delay = 0;
+    } catch (error) {
+      console.error('Outbox publish failed:', (error as Error).message);
+      delay = OUTBOX_ERROR_BACKOFF_MS;
+    }
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+
+/** Run the outbox publisher; pending records remain durable on failure. */
 export async function startOutboxPublisher(): Promise<void> {
   try {
     await producer.connect();
-    setInterval(() => publishOutboxOnce().catch((error) => console.error('Outbox publish failed:', error.message)), 1500);
+    void runOutboxLoop();
     console.log('Kafka outbox publisher connected');
   } catch (error) {
     console.warn('Kafka is unavailable; outbox rows are retained:', (error as Error).message);
